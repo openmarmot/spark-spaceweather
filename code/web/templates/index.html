@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Spark Space Weather — Surya 1.0</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Source+Sans+3:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='1') }}" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark">SURYA</span>
+      <div>
+        <h1>Spark Space Weather</h1>
+        <p class="sub">NASA/IBM Surya 1.0 on this Spark · archive SDO init · SWPC comparison on :8089</p>
+      </div>
+    </div>
+    <div id="model-pill" class="pill cold">Surya cold</div>
+  </header>
+
+  <main class="dash">
+    <section class="col local">
+      <section class="panel setup">
+        <header class="source-head">
+          <p class="source-tag sun">Surya · local AI model</p>
+          <h2>Solar-disk forecast</h2>
+          <p>
+            The Spark rolls NASA/IBM <strong>Surya 1.0</strong> from <strong>live JSOC NRT</strong>
+            AIA synoptic + HMI line-of-sight magnetograms (1k FITS, upsampled to 4096²).
+            Vector B and Doppler are not on the public NRT HTTP tree, so those channels
+            are zero. Surya emits short-lead <em>solar-disk</em> imagery. It does
+            <strong>not</strong> emit Kp, aurora, or CME arrival — those are NOAA SWPC, on the right.
+            Smoke still uses the 2014 <code>nasa-surya-bench</code> hour.
+          </p>
+        </header>
+
+        <fieldset class="horizon">
+          <legend>Lead time</legend>
+          <p class="hint">
+            Surya steps one hour at a time. Default is 2 hours.
+            First run also downloads weights into the Hugging Face cache.
+          </p>
+          <div class="horizon-pills" id="horizon-pills"></div>
+          <p id="horizon-skill" class="skill"></p>
+        </fieldset>
+
+        <div class="time-row">
+          <label>Start UTC <input id="start-utc" type="text" placeholder="latest archive hour" /></label>
+          <label>End UTC <input id="end-utc" type="text" placeholder="auto from lead" /></label>
+        </div>
+        <p class="hint">Blank start/end = latest live JSOC NRT hour (today’s Sun). Smoke uses the canned 2014-10-23 bench file.</p>
+
+        <div class="run-row">
+          <button type="button" id="btn-run" class="primary">Run forecast</button>
+          <button type="button" id="btn-smoke" class="ghost">Smoke (2014-10-23)</button>
+          <button type="button" id="btn-sample" class="ghost">Load last forecast</button>
+          <span id="eta" class="hint"></span>
+        </div>
+      </section>
+
+      <section id="progress-panel" class="panel progress" hidden>
+        <div class="progress-head">
+          <h2 id="progress-title">Running on the Spark…</h2>
+          <span id="progress-pct">0%</span>
+        </div>
+        <div class="bar"><div id="bar-fill"></div></div>
+        <p id="progress-status" class="hint"></p>
+        <pre id="progress-log"></pre>
+      </section>
+
+      <section id="results" class="results" hidden>
+        <section class="panel hero-wx">
+          <div>
+            <p class="eyebrow">Surya disk rollout</p>
+            <div class="temp-row">
+              <span id="res-lead" class="big-temp"></span>
+            </div>
+            <p id="res-meta" class="hint"></p>
+          </div>
+          <dl class="facts">
+            <div><dt>Init SDO</dt><dd id="res-init"></dd></div>
+            <div><dt>Model</dt><dd id="res-model"></dd></div>
+            <div><dt>Device</dt><dd id="res-device"></dd></div>
+            <div><dt>Runtime</dt><dd id="res-time"></dd></div>
+          </dl>
+        </section>
+        <section class="panel">
+          <h2>Predicted disk</h2>
+          <p class="chart-help">AIA 171 / 193 / 304 and HMI magnetogram from <code>prediction.nc</code>. Ground truth is shown when the bench hour includes it.</p>
+          <div id="disk-grid" class="disk-grid"></div>
+        </section>
+      </section>
+    </section>
+
+    <section class="col ops">
+      <section class="panel">
+        <header class="source-head">
+          <p class="source-tag noaa">NOAA SWPC · operational, not Surya</p>
+          <h2>Live space weather</h2>
+          <p>
+            These fields come from NOAA SWPC JSON products and NASA DONKI.
+            They refresh about once a minute and work even if Surya is cold.
+          </p>
+        </header>
+        <p id="swpc-stamp" class="hint"></p>
+        <div class="scale-row" id="scale-row"></div>
+        <dl class="facts facts-wide">
+          <div><dt>Kp now</dt><dd id="kp-now">—</dd></div>
+          <div><dt>L1 speed</dt><dd id="l1-speed">—</dd></div>
+          <div><dt>L1 density</dt><dd id="l1-density">—</dd></div>
+          <div><dt>Bz (GSM)</dt><dd id="l1-bz">—</dd></div>
+          <div><dt>GOES X-ray</dt><dd id="goes-class">—</dd></div>
+          <div><dt>F10.7</dt><dd id="f107">—</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel">
+        <h2>Kp (observed + 3-day forecast)</h2>
+        <p class="chart-help">NOAA planetary Kp. Predicted values are SWPC, not Surya.</p>
+        <div class="chart-wrap"><canvas id="chart-kp"></canvas></div>
+      </section>
+      <section class="panel">
+        <h2>L1 solar wind</h2>
+        <p class="chart-help">Real-time solar wind at L1 (<code>/json/rtsw/</code>). Speed, density, and Bz.</p>
+        <div class="chart-wrap"><canvas id="chart-l1"></canvas></div>
+      </section>
+      <section class="panel">
+        <h2>GOES X-ray</h2>
+        <p class="chart-help">GOES primary 0.1–0.8 nm flux. Flare class is from this channel, not from Surya.</p>
+        <div class="chart-wrap"><canvas id="chart-goes"></canvas></div>
+      </section>
+      <section class="panel">
+        <h2>WSA-ENLIL at Earth</h2>
+        <p class="chart-help">NOAA WSA-ENLIL solar-wind prediction — <strong>not Surya</strong>. Radial speed and density at Earth.</p>
+        <div class="chart-wrap"><canvas id="chart-enlil"></canvas></div>
+      </section>
+      <section class="panel">
+        <h2>OVATION aurora</h2>
+        <p class="chart-help">SWPC OVATION nowcast. Global probability, not a city forecast.</p>
+        <div id="aurora-map"></div>
+      </section>
+      <section class="panel">
+        <h2>DONKI (7 days)</h2>
+        <div class="split">
+          <div>
+            <h3>Flares</h3>
+            <ul id="donki-flares" class="event-list"></ul>
+          </div>
+          <div>
+            <h3>CMEs</h3>
+            <ul id="donki-cmes" class="event-list"></ul>
+          </div>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>SWPC alerts</h2>
+        <ul id="alerts" class="event-list"></ul>
+      </section>
+      <section class="panel">
+        <h2>3-day text forecast</h2>
+        <pre id="forecast-text" class="raw"></pre>
+      </section>
+    </section>
+  </main>
+
+  <footer>
+    <p>
+      Research dashboard. Not an SWPC product. Surya forecasts solar-disk evolution from archive SDO;
+      it is not a Kp, aurora, or rain analog. Native grid is SDO 4096², 12-minute cadence (bench files are hourly).
+    </p>
+    <nav class="refs" aria-label="Sources">
+      <a href="https://github.com/NASA-IMPACT/Surya" target="_blank" rel="noopener">Surya on GitHub</a>
+      <a href="https://huggingface.co/nasa-ibm-ai4science/Surya-1.0" target="_blank" rel="noopener">Surya-1.0 weights</a>
+      <a href="https://arxiv.org/abs/2508.14112" target="_blank" rel="noopener">Paper</a>
+      <a href="https://www.swpc.noaa.gov/" target="_blank" rel="noopener">NOAA SWPC</a>
+      <a href="https://ccmc.gsfc.nasa.gov/tools/DONKI/" target="_blank" rel="noopener">NASA DONKI</a>
+    </nav>
+  </footer>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="{{ url_for('static', filename='app.js', v='2') }}"></script>
+</body>
+</html>

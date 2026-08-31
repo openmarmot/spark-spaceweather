@@ -1,0 +1,13 @@
+outputs/
+data/
+vendor/
+__pycache__/
+*.pyc
+*.pyo
+.cache/
+*.nc
+*.pt
+.venv/
+*.egg-info/
+web.log
+.uvcache/
