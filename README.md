@@ -69,7 +69,7 @@ The site runs **inside** the `spark-spaceweather` container (that is where the G
 Two columns:
 
 - **Left — local AI.** Surya status, lead time (1 / 2 / 6 / 12 h), optional UTC window, disk previews from `prediction.nc`.
-- **Right — operational.** NOAA G/S/R scales, Kp, L1 plasma + Bz, GOES X-ray, F10.7, OVATION, WSA-ENLIL (labeled **not Surya**), DONKI flares/CMEs, SWPC alerts. Polls ~60 s. Works if Surya is cold.
+- **Right — operational.** NOAA G/S/R scales, Kp, L1 plasma + Bz, GOES X-ray, F10.7, OVATION, WSA-ENLIL (labeled **not Surya**), DONKI flares/CMEs, SWPC alerts. Origin fetches match product cadence (L1/GOES ~90 s, alerts/OVATION ~5 min, Enlil/DONKI ~15 min) and pause when no tab is open. Works if Surya is cold.
 
 One GPU job at a time (file lock + worker queue). spark-weather on 8088 is a *different* container and a *different* model; do not put Earth2Studio and Surya in the same image.
 

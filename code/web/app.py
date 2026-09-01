@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from surya_core import HORIZONS, parse_utc  # noqa: E402
-from swpc import fetch_swpc  # noqa: E402
+from swpc import fetch_swpc, read_cache  # noqa: E402
 
 JOBS_DIR = ROOT / "outputs" / "jobs"
 PORT = int(os.environ.get("SPARK_SPACEWEATHER_PORT", "8089"))
@@ -35,6 +35,10 @@ _worker_started = False
 _model_state = "cold"
 _swpc_cache: dict | None = None
 _swpc_lock = threading.Lock()
+_swpc_wake = threading.Event()
+_last_swpc_client = 0.0
+SWPC_IDLE_AFTER_S = 180
+SWPC_LOOP_S = 30
 
 
 def utc_now() -> str:
@@ -183,28 +187,53 @@ def load_jobs_from_disk() -> None:
         _jobs[data["id"]] = data
 
 
-def swpc_snapshot(force: bool = False) -> dict:
+def _swpc_client_active() -> bool:
+    last = _last_swpc_client
+    return last > 0 and (time.monotonic() - last) < SWPC_IDLE_AFTER_S
+
+
+def _note_swpc_client() -> None:
+    global _last_swpc_client
+    _last_swpc_client = time.monotonic()
+    _swpc_wake.set()
+
+
+def swpc_snapshot(force: bool = False, refresh: bool = False) -> dict:
     global _swpc_cache
     with _swpc_lock:
-        try:
-            _swpc_cache = fetch_swpc(force=force)
-        except Exception as exc:  # noqa: BLE001
+        have = _swpc_cache
+        if have is None:
+            have = read_cache()
+            if have is not None:
+                _swpc_cache = have
+        if have is not None and not force and not refresh:
+            return have
+    try:
+        data = fetch_swpc(force=force)
+    except Exception as exc:  # noqa: BLE001
+        with _swpc_lock:
             if _swpc_cache is None:
                 _swpc_cache = {
                     "fetched_utc": utc_now(),
                     "errors": {"swpc": f"{type(exc).__name__}: {exc}"},
                     "disclaimer": "SWPC fetch failed.",
                 }
-        return _swpc_cache
+            return _swpc_cache
+    with _swpc_lock:
+        _swpc_cache = data
+        return data
 
 
 def swpc_loop() -> None:
     while True:
+        _swpc_wake.wait(timeout=SWPC_LOOP_S)
+        _swpc_wake.clear()
+        if not _swpc_client_active():
+            continue
         try:
-            swpc_snapshot(force=True)
+            swpc_snapshot(refresh=True)
         except Exception:
             traceback.print_exc()
-        time.sleep(60)
 
 
 @app.get("/")
@@ -237,6 +266,7 @@ def health():
 
 @app.get("/api/swpc")
 def swpc_ep():
+    _note_swpc_client()
     return jsonify(swpc_snapshot())
 
 
@@ -364,7 +394,6 @@ def main() -> None:
     load_jobs_from_disk()
     ensure_worker()
     threading.Thread(target=swpc_loop, name="swpc-poll", daemon=True).start()
-    threading.Thread(target=lambda: swpc_snapshot(force=True), daemon=True).start()
     print(f"Spark Space Weather listening on 0.0.0.0:{PORT}", flush=True)
     app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False, threaded=True)
 

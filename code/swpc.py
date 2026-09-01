@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -12,9 +13,40 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 CACHE_PATH = ROOT / "outputs" / "swpc_cache.json"
-TTL_S = 60
 UA = "SparkSpaceWeather/1.0 (local DGX Spark; research dashboard; not an SWPC product)"
 TIMEOUT = 12.0
+BACKOFF_MAX_S = 30 * 60
+
+# Match origin cadence, not the UI poll. Realtime files update ~1 min;
+# alerts/OVATION a few minutes; Enlil/F10.7/DONKI hours.
+GROUPS: dict[str, dict[str, Any]] = {
+    "realtime": {
+        "ttl_s": 90,
+        "swpc": ("kp_1m", "rtsw_mag", "rtsw_wind", "goes_xrays"),
+    },
+    "nowcast": {
+        "ttl_s": 300,
+        "swpc": ("scales", "kp", "kp_forecast", "ovation", "alerts"),
+    },
+    "slow": {
+        "ttl_s": 900,
+        "swpc": ("enlil", "f107", "forecast_text"),
+    },
+    "donki": {
+        "ttl_s": 900,
+        "swpc": (),
+        "donki": True,
+    },
+}
+
+DISCLAIMER = (
+    "NOAA SWPC and NASA DONKI operational products. Not produced by Surya. "
+    "This dashboard is not an SWPC product."
+)
+
+_fetch_lock = threading.Lock()
+_backoff_until: dict[str, datetime] = {}
+_fail_streak: dict[str, int] = {}
 
 SWPC = {
     "scales": "https://services.swpc.noaa.gov/products/noaa-scales.json",
@@ -353,57 +385,178 @@ def _donki() -> tuple[dict[str, Any], dict[str, str]]:
     return out, errors
 
 
-def summarize(raw: dict[str, Any], errors: dict[str, str]) -> dict[str, Any]:
-    donki, donki_err = _donki()
-    errors.update(donki_err)
-    text = raw.get("forecast_text")
-    if isinstance(text, str):
-        text = text.strip()[:4000]
-    else:
-        text = None
+def _blank_summary() -> dict[str, Any]:
     return {
-        "fetched_utc": utc_now(),
-        "errors": errors,
-        "disclaimer": (
-            "NOAA SWPC and NASA DONKI operational products. Not produced by Surya. "
-            "This dashboard is not an SWPC product."
-        ),
-        "scales": _scales(raw.get("scales")),
-        "kp_now": _latest_kp(raw.get("kp")),
-        "kp_forecast": _kp_forecast(raw.get("kp_forecast")),
-        "l1": _l1(raw.get("rtsw_mag"), raw.get("rtsw_wind")),
-        "goes": _goes(raw.get("goes_xrays")),
-        "f107": _f107(raw.get("f107")),
-        "enlil": _enlil(raw.get("enlil")),
-        "ovation": _ovation(raw.get("ovation")),
-        "alerts": _alerts(raw.get("alerts")),
-        "forecast_text": text,
-        "donki": donki,
+        "fetched_utc": None,
+        "group_fetched_utc": {},
+        "errors": {},
+        "disclaimer": DISCLAIMER,
+        "scales": {},
+        "kp_now": None,
+        "kp_forecast": [],
+        "l1": {},
+        "goes": {},
+        "f107": None,
+        "enlil": {},
+        "ovation": {},
+        "alerts": [],
+        "forecast_text": None,
+        "donki": {"cme": [], "flr": [], "gst": []},
     }
 
 
-def fetch_swpc(force: bool = False) -> dict[str, Any]:
-    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if not force and CACHE_PATH.exists():
-        try:
-            cached = json.loads(CACHE_PATH.read_text())
-            fetched = datetime.fromisoformat(cached["fetched_utc"].replace("Z", "+00:00"))
-            if datetime.now(timezone.utc) - fetched < timedelta(seconds=TTL_S):
-                return cached
-        except (OSError, json.JSONDecodeError, KeyError, ValueError):
-            pass
+def _parse_stamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
+
+def _group_error_keys(name: str) -> tuple[str, ...]:
+    spec = GROUPS[name]
+    keys = tuple(spec.get("swpc") or ())
+    if spec.get("donki"):
+        keys = keys + ("donki_cme", "donki_flr", "donki_gst")
+    return keys
+
+
+def _in_backoff(name: str) -> bool:
+    until = _backoff_until.get(name)
+    return until is not None and datetime.now(timezone.utc) < until
+
+
+def _clear_backoff(name: str) -> None:
+    _backoff_until.pop(name, None)
+    _fail_streak.pop(name, None)
+
+
+def _bump_backoff(name: str) -> None:
+    n = _fail_streak.get(name, 0) + 1
+    _fail_streak[name] = n
+    delay = min(int(GROUPS[name]["ttl_s"]) * (2**n), BACKOFF_MAX_S)
+    _backoff_until[name] = datetime.now(timezone.utc) + timedelta(seconds=delay)
+
+
+def _summarize_group(name: str, raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if name == "realtime":
+        if "rtsw_mag" in raw or "rtsw_wind" in raw:
+            out["l1"] = _l1(raw.get("rtsw_mag"), raw.get("rtsw_wind"))
+        if "goes_xrays" in raw:
+            out["goes"] = _goes(raw.get("goes_xrays"))
+    elif name == "nowcast":
+        if "scales" in raw:
+            out["scales"] = _scales(raw.get("scales"))
+        if "kp" in raw:
+            out["kp_now"] = _latest_kp(raw.get("kp"))
+        if "kp_forecast" in raw:
+            out["kp_forecast"] = _kp_forecast(raw.get("kp_forecast"))
+        if "ovation" in raw:
+            out["ovation"] = _ovation(raw.get("ovation"))
+        if "alerts" in raw:
+            out["alerts"] = _alerts(raw.get("alerts"))
+    elif name == "slow":
+        if "f107" in raw:
+            out["f107"] = _f107(raw.get("f107"))
+        if "enlil" in raw:
+            out["enlil"] = _enlil(raw.get("enlil"))
+        if "forecast_text" in raw:
+            text = raw.get("forecast_text")
+            out["forecast_text"] = text.strip()[:4000] if isinstance(text, str) else None
+    return out
+
+
+def _refresh_group(name: str) -> tuple[dict[str, Any], dict[str, str], bool]:
+    spec = GROUPS[name]
     raw: dict[str, Any] = {}
     errors: dict[str, str] = {}
-    for key, url in SWPC.items():
-        payload, err = fetch_one(key, url)
+    ok = False
+    for key in spec.get("swpc") or ():
+        payload, err = fetch_one(key, SWPC[key])
         if err:
             errors[key] = err
         else:
             raw[key] = payload
-    summary = summarize(raw, errors)
-    CACHE_PATH.write_text(json.dumps(summary, default=str) + "\n")
-    return summary
+            ok = True
+    fields = _summarize_group(name, raw)
+    if spec.get("donki"):
+        donki, donki_err = _donki()
+        errors.update(donki_err)
+        if not donki_err:
+            fields["donki"] = donki
+            ok = True
+        elif any(donki.get(k) for k in ("cme", "flr", "gst")):
+            fields["donki"] = donki
+            ok = True
+    return fields, errors, ok
+
+
+def read_cache() -> dict[str, Any] | None:
+    if not CACHE_PATH.exists():
+        return None
+    try:
+        cached = json.loads(CACHE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cached, dict) or "fetched_utc" not in cached:
+        return None
+    return cached
+
+
+def _group_due(cache: dict[str, Any], name: str, force: bool) -> bool:
+    if force:
+        return True
+    if _in_backoff(name):
+        return False
+    stamps = cache.get("group_fetched_utc")
+    stamp = stamps.get(name) if isinstance(stamps, dict) else None
+    if not stamp:
+        # New group on an already-split cache: fetch it. Legacy single-TTL
+        # caches have no per-group stamps — fall back to fetched_utc.
+        if isinstance(stamps, dict) and stamps:
+            return True
+        stamp = cache.get("fetched_utc")
+    fetched = _parse_stamp(stamp)
+    if fetched is None:
+        return True
+    age = datetime.now(timezone.utc) - fetched
+    return age >= timedelta(seconds=int(GROUPS[name]["ttl_s"]))
+
+
+def fetch_swpc(force: bool = False) -> dict[str, Any]:
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _fetch_lock:
+        cached = read_cache() or _blank_summary()
+        due = [name for name in GROUPS if _group_due(cached, name, force)]
+        if not due:
+            return cached
+
+        summary = dict(cached)
+        errors = dict(summary.get("errors") or {})
+        group_fetched = dict(summary.get("group_fetched_utc") or {})
+        summary["errors"] = errors
+        summary["group_fetched_utc"] = group_fetched
+        summary["disclaimer"] = DISCLAIMER
+
+        for name in due:
+            fields, group_err, ok = _refresh_group(name)
+            for key in _group_error_keys(name):
+                errors.pop(key, None)
+            errors.update(group_err)
+            if ok:
+                summary.update(fields)
+                group_fetched[name] = utc_now()
+                _clear_backoff(name)
+            else:
+                _bump_backoff(name)
+
+        stamps = [s for s in group_fetched.values() if isinstance(s, str)]
+        if stamps:
+            summary["fetched_utc"] = max(stamps)
+        CACHE_PATH.write_text(json.dumps(summary, default=str) + "\n")
+        return summary
 
 
 def main() -> int:
